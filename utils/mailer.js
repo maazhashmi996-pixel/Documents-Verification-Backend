@@ -2,19 +2,29 @@ const nodemailer = require('nodemailer');
 
 let transporter;
 
-const isConfigured = () => Boolean(process.env.SMTP_USER && process.env.SMTP_PASS);
+const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
+const MAIL_TIMEOUT_MS = 15000;
+
+// Brevo's HTTPS API is used when BREVO_API_KEY is set (hosts such as Railway can block SMTP ports).
+// Without it we fall back to SMTP, which is handy for local development.
+const brevoKey = () => (process.env.BREVO_API_KEY || '').trim();
+const smtpConfigured = () => Boolean(process.env.SMTP_USER && process.env.SMTP_PASS);
+const isConfigured = () => Boolean(brevoKey()) || smtpConfigured();
 
 const getTransporter = () => {
     if (transporter) return transporter;
-    if (!isConfigured()) {
-        throw new Error('Email is not configured. Set SMTP_USER and SMTP_PASS in the backend .env file.');
+    if (!smtpConfigured()) {
+        throw new Error('Email is not configured. Set BREVO_API_KEY and MAIL_FROM (or SMTP_USER and SMTP_PASS).');
     }
     const port = Number(process.env.SMTP_PORT) || 465;
     transporter = nodemailer.createTransport({
         host: process.env.SMTP_HOST || 'smtp.gmail.com',
         port,
         secure: port === 465, // 465 = SSL, 587 = STARTTLS
-        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+        connectionTimeout: MAIL_TIMEOUT_MS,
+        greetingTimeout: MAIL_TIMEOUT_MS,
+        socketTimeout: MAIL_TIMEOUT_MS
     });
     return transporter;
 };
@@ -34,7 +44,32 @@ const shell = (inner) => `
   </div>
 </div>`;
 
+// Accepts "name@site.com" or "Qual Check <name@site.com>"
+const parseSender = (value = '') => {
+    const match = value.trim().match(/^(.*)<([^<>]+)>$/);
+    const email = (match ? match[2] : value).trim();
+    const name = match ? match[1].trim().replace(/^["']|["']$/g, '').trim() : '';
+    return { name: name || 'Qual Check', email };
+};
+
+const sendWithBrevo = async ({ to, subject, text, html }) => {
+    const sender = parseSender(process.env.MAIL_FROM);
+    if (!sender.email) throw new Error('MAIL_FROM is not set. Use a sender email verified in Brevo.');
+
+    const res = await fetch(BREVO_URL, {
+        method: 'POST',
+        headers: { 'api-key': brevoKey(), 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ sender, to: [{ email: to }], subject, textContent: text, htmlContent: html }),
+        signal: AbortSignal.timeout(MAIL_TIMEOUT_MS)
+    });
+    if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(`Brevo rejected the email (${res.status}): ${detail.slice(0, 300)}`);
+    }
+};
+
 const send = async ({ to, subject, text, html }) => {
+    if (brevoKey()) return sendWithBrevo({ to, subject, text, html });
     const from = process.env.MAIL_FROM || `"Qual Check" <${process.env.SMTP_USER}>`;
     await getTransporter().sendMail({ from, to, subject, text, html });
 };
